@@ -1,0 +1,8 @@
+# Secrets — never commit these. They are generated on each host by deploy-on-host.sh.
+secret.key
+login.hash
+login-password.txt
+
+.venv/
+__pycache__/
+*.pyc

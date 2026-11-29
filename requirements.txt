@@ -1,0 +1,4 @@
+fastmcp
+argon2-cffi
+uvicorn
+httpx
