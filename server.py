@@ -161,10 +161,114 @@ import fastmcp.server.auth.providers.in_memory as _in_memory_auth
 
 _in_memory_auth.DEFAULT_ACCESS_TOKEN_EXPIRY_SECONDS = 30 * 24 * 3600
 
-auth_provider = InMemoryOAuthProvider(
+class PersistentOAuthProvider(InMemoryOAuthProvider):
+    """InMemoryOAuthProvider with its state mirrored to a JSON file.
+
+    Client registrations and tokens otherwise live only in process
+    memory, so every server restart forced each client to re-register
+    and re-authorize from scratch ("Client ID not found"). The store
+    sits next to this file (chmod 600) and is rewritten atomically on
+    every mutation, so registrations and tokens survive restarts.
+    """
+
+    def __init__(self, *args, store_path: str, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._store_path = store_path
+        self._load_store()
+
+    def _load_store(self) -> None:
+        from mcp.server.auth.provider import AccessToken, AuthorizationCode, RefreshToken
+        from mcp.shared.auth import OAuthClientInformationFull
+
+        try:
+            with open(self._store_path) as f:
+                data = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return
+        self.clients = {
+            k: OAuthClientInformationFull.model_validate(v)
+            for k, v in data.get("clients", {}).items()
+        }
+        self.auth_codes = {
+            k: AuthorizationCode.model_validate(v)
+            for k, v in data.get("auth_codes", {}).items()
+        }
+        self.access_tokens = {
+            k: AccessToken.model_validate(v)
+            for k, v in data.get("access_tokens", {}).items()
+        }
+        self.refresh_tokens = {
+            k: RefreshToken.model_validate(v)
+            for k, v in data.get("refresh_tokens", {}).items()
+        }
+        self._access_to_refresh_map = dict(data.get("access_to_refresh", {}))
+        self._refresh_to_access_map = dict(data.get("refresh_to_access", {}))
+
+    def _save_store(self) -> None:
+        data = {
+            "clients": {k: v.model_dump(mode="json") for k, v in self.clients.items()},
+            "auth_codes": {k: v.model_dump(mode="json") for k, v in self.auth_codes.items()},
+            "access_tokens": {
+                k: v.model_dump(mode="json") for k, v in self.access_tokens.items()
+            },
+            "refresh_tokens": {
+                k: v.model_dump(mode="json") for k, v in self.refresh_tokens.items()
+            },
+            "access_to_refresh": self._access_to_refresh_map,
+            "refresh_to_access": self._refresh_to_access_map,
+        }
+        tmp = self._store_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self._store_path)
+
+    async def register_client(self, *args, **kwargs):
+        result = await super().register_client(*args, **kwargs)
+        self._save_store()
+        return result
+
+    async def authorize(self, *args, **kwargs):
+        result = await super().authorize(*args, **kwargs)
+        self._save_store()
+        return result
+
+    async def load_authorization_code(self, *args, **kwargs):
+        result = await super().load_authorization_code(*args, **kwargs)
+        self._save_store()
+        return result
+
+    async def exchange_authorization_code(self, *args, **kwargs):
+        result = await super().exchange_authorization_code(*args, **kwargs)
+        self._save_store()
+        return result
+
+    async def load_refresh_token(self, *args, **kwargs):
+        result = await super().load_refresh_token(*args, **kwargs)
+        self._save_store()
+        return result
+
+    async def exchange_refresh_token(self, *args, **kwargs):
+        result = await super().exchange_refresh_token(*args, **kwargs)
+        self._save_store()
+        return result
+
+    async def load_access_token(self, *args, **kwargs):
+        result = await super().load_access_token(*args, **kwargs)
+        self._save_store()
+        return result
+
+    async def revoke_token(self, *args, **kwargs):
+        result = await super().revoke_token(*args, **kwargs)
+        self._save_store()
+        return result
+
+
+auth_provider = PersistentOAuthProvider(
     base_url=BASE_URL,
     issuer_url=BASE_URL,
     client_registration_options=ClientRegistrationOptions(enabled=True),
+    store_path=os.path.join(BASE_DIR, "oauth-store.json"),
 )
 
 mcp = FastMCP(SERVER_NAME, auth=auth_provider)
