@@ -7,9 +7,10 @@ OAuth authorize endpoint is gated by a password login (argon2 hash in
 login.hash; plaintext kept in login-password.txt, chmod 600, on the host
 only, for the owner to read over SSH).
 
-The OAuth provider, login gate and token-endpoint compatibility shim
-follow the same pattern as a sibling android-mcp server by the same author.
+Pattern copied from the proven android-mcp server on x230 (same OAuth
+provider, login gate and token-endpoint compatibility shim).
 """
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -150,6 +151,16 @@ LOGIN_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 
 from mcp.server.auth.settings import ClientRegistrationOptions
 
+# The in-memory provider's default access-token lifetime is 1 hour, and
+# some clients (Gemini's connector backend) do not refresh reliably:
+# every missed refresh surfaced as a "disconnected" connector that the
+# owner had to re-authorize by hand. The provider module reads these
+# constants at call time, so extending them here is enough. Refresh
+# tokens already never expire.
+import fastmcp.server.auth.providers.in_memory as _in_memory_auth
+
+_in_memory_auth.DEFAULT_ACCESS_TOKEN_EXPIRY_SECONDS = 30 * 24 * 3600
+
 auth_provider = InMemoryOAuthProvider(
     base_url=BASE_URL,
     issuer_url=BASE_URL,
@@ -201,37 +212,46 @@ def _trunc(text: str, limit: int) -> str:
 
 
 @mcp.tool
-def run_command(command: str, timeout: int = 120, cwd: str = "") -> str:
+async def run_command(command: str, timeout: int = 120, cwd: str = "") -> str:
     """Run a shell command on this PC as the owner user (bash -lc).
 
     Full command execution: anything the owner could run in a terminal.
     Returns JSON with exit_code, stdout and stderr (each truncated).
     timeout is clamped to 1..600 seconds. cwd defaults to the home dir.
+
+    Async subprocess on purpose: a long command must never stall the
+    server's event loop, or other sessions' calls time out and their
+    connections drop.
     """
     timeout = max(1, min(int(timeout), 600))
     workdir = os.path.expanduser(cwd) if cwd else os.path.expanduser("~")
+    proc = await asyncio.create_subprocess_exec(
+        "/bin/bash",
+        "-lc",
+        command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=workdir,
+    )
     try:
-        r = subprocess.run(
-            ["/bin/bash", "-lc", command],
-            capture_output=True,
-            timeout=timeout,
-            cwd=workdir,
-        )
-    except subprocess.TimeoutExpired as e:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except (asyncio.TimeoutError, TimeoutError):
+        proc.kill()
+        out, err = await proc.communicate()
         return json.dumps(
             {
                 "exit_code": None,
                 "timed_out": True,
-                "stdout": _trunc((e.stdout or b"").decode(errors="replace"), 30000),
-                "stderr": _trunc((e.stderr or b"").decode(errors="replace"), 10000),
+                "stdout": _trunc(out.decode(errors="replace"), 30000),
+                "stderr": _trunc(err.decode(errors="replace"), 10000),
             },
             ensure_ascii=False,
         )
     return json.dumps(
         {
-            "exit_code": r.returncode,
-            "stdout": _trunc(r.stdout.decode(errors="replace"), 30000),
-            "stderr": _trunc(r.stderr.decode(errors="replace"), 10000),
+            "exit_code": proc.returncode,
+            "stdout": _trunc(out.decode(errors="replace"), 30000),
+            "stderr": _trunc(err.decode(errors="replace"), 10000),
         },
         ensure_ascii=False,
     )
@@ -279,9 +299,9 @@ def list_dir(path: str = "~") -> str:
 
 
 @mcp.tool
-def list_processes(filter: str = "") -> str:
+async def list_processes(filter: str = "") -> str:
     """List processes (ps aux), optionally filtered by a substring."""
-    r = subprocess.run(["ps", "aux"], capture_output=True, timeout=15)
+    r = await asyncio.to_thread(subprocess.run, ["ps", "aux"], capture_output=True, timeout=15)
     lines = r.stdout.decode(errors="replace").splitlines()
     if filter:
         lines = [lines[0]] + [ln for ln in lines[1:] if filter in ln] if lines else lines
@@ -289,9 +309,10 @@ def list_processes(filter: str = "") -> str:
 
 
 @mcp.tool
-def system_info() -> str:
+async def system_info() -> str:
     """Hostname, OS, kernel, uptime, disk and memory overview."""
-    r = subprocess.run(
+    r = await asyncio.to_thread(
+        subprocess.run,
         ["/bin/bash", "-lc", "hostname; uname -a; uptime; df -h / /home 2>/dev/null; free -h"],
         capture_output=True,
         timeout=20,
@@ -300,7 +321,7 @@ def system_info() -> str:
 
 
 @mcp.tool
-def screenshot() -> Image:
+async def screenshot() -> Image:
     """Capture the desktop screen as a PNG image (best effort).
 
     Tries gnome-screenshot, then grim, then scrot, using the desktop
@@ -315,7 +336,7 @@ def screenshot() -> Image:
     errors = []
     for cmd in attempts:
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=20)
+            r = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, timeout=20)
             if r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 0:
                 with open(tmp, "rb") as f:
                     data = f.read()
@@ -335,11 +356,11 @@ def _input_env() -> dict:
 
 
 @mcp.tool
-def type_text(text: str) -> str:
+async def type_text(text: str) -> str:
     """Type text at the current focus (ydotool, falling back to xdotool)."""
     for cmd in (["ydotool", "type", "--", text], ["xdotool", "type", "--", text]):
         try:
-            r = subprocess.run(cmd, capture_output=True, timeout=30, env=_input_env())
+            r = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, timeout=30, env=_input_env())
             if r.returncode == 0:
                 return "ok"
         except FileNotFoundError:
@@ -348,14 +369,14 @@ def type_text(text: str) -> str:
 
 
 @mcp.tool
-def press_key(key: str) -> str:
+async def press_key(key: str) -> str:
     """Press a key or combo, xdotool syntax (e.g. 'Return', 'ctrl+c', 'alt+Tab').
 
     With ydotool, common names are mapped to keycodes; xdotool is tried
     first because it accepts names directly.
     """
     try:
-        r = subprocess.run(["xdotool", "key", "--", key], capture_output=True, timeout=15, env=_input_env())
+        r = await asyncio.to_thread(subprocess.run, ["xdotool", "key", "--", key], capture_output=True, timeout=15, env=_input_env())
         if r.returncode == 0:
             return "ok"
     except FileNotFoundError:
@@ -364,12 +385,12 @@ def press_key(key: str) -> str:
 
 
 @mcp.tool
-def mouse_click(x: int, y: int, button: str = "left") -> str:
+async def mouse_click(x: int, y: int, button: str = "left") -> str:
     """Move the pointer to (x, y) and click (xdotool; best effort)."""
     btn = {"left": "1", "middle": "2", "right": "3"}.get(button, "1")
     try:
-        r1 = subprocess.run(["xdotool", "mousemove", str(x), str(y)], capture_output=True, timeout=15, env=_input_env())
-        r2 = subprocess.run(["xdotool", "click", btn], capture_output=True, timeout=15, env=_input_env())
+        r1 = await asyncio.to_thread(subprocess.run, ["xdotool", "mousemove", str(x), str(y)], capture_output=True, timeout=15, env=_input_env())
+        r2 = await asyncio.to_thread(subprocess.run, ["xdotool", "click", btn], capture_output=True, timeout=15, env=_input_env())
         if r1.returncode == 0 and r2.returncode == 0:
             return "ok"
     except FileNotFoundError:
@@ -380,7 +401,13 @@ def mouse_click(x: int, y: int, button: str = "left") -> str:
 if __name__ == "__main__":
     import uvicorn
 
-    app = mcp.http_app()
+    # Stateless HTTP: no server-side session table. Clients that keep a
+    # session id per chat (Gemini's connector backend) otherwise got a
+    # 404 "session not found" whenever they resumed a forgotten session,
+    # and one chat tearing its session down could break another chat
+    # sharing it. Stateless requests are independent, so concurrent
+    # sessions cannot disconnect each other.
+    app = mcp.http_app(stateless_http=True)
     app.add_middleware(LoginGateMiddleware)
     app.add_middleware(TokenClientIdMiddleware)
     uvicorn.run(app, host=HOST, port=PORT, root_path=os.environ.get("PCMCP_ROOT_PATH", ""))

@@ -30,8 +30,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${HOME}/pc-mcp
-ExecStart=${HOME}/pc-mcp/.venv/bin/python ${HOME}/pc-mcp/server.py
+WorkingDirectory=/home/ryu/pc-mcp
+ExecStart=/home/ryu/pc-mcp/.venv/bin/python /home/ryu/pc-mcp/server.py
 Restart=on-failure
 RestartSec=3
 Environment=PCMCP_BASE_URL=${BASE_URL}
@@ -47,6 +47,14 @@ Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${USERID}/bus
 [Install]
 WantedBy=default.target
 EOF
+# KillMode=process: commands launched through the MCP server (long-lived
+# dev servers, downloads) live in this unit's cgroup. Restarting the MCP
+# server must not take them down with it.
+mkdir -p ~/.config/systemd/user/pc-mcp.service.d
+cat > ~/.config/systemd/user/pc-mcp.service.d/killmode.conf <<'KMEOF'
+[Service]
+KillMode=process
+KMEOF
 systemctl --user daemon-reload
 systemctl --user enable --now pc-mcp
 sleep 3

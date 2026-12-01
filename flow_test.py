@@ -87,7 +87,9 @@ with httpx.Client(base_url=base, follow_redirects=False, timeout=30) as c:
     )
     print("token:", r.status_code)
     assert r.status_code == 200, r.text[:300]
-    access = r.json()["access_token"]
+    tok = r.json()
+    print("expires_in:", tok.get("expires_in"))
+    access = tok["access_token"]
 
     headers = {
         "Authorization": f"Bearer {access}",
@@ -131,4 +133,23 @@ with httpx.Client(base_url=base, follow_redirects=False, timeout=30) as c:
     )
     out = sse_json(r)["result"]["content"][0]["text"]
     print("run_command result:", out[:200])
+
+    # Stateless check: a fresh tools/call with no session id must work.
+    bare = {
+        "Authorization": f"Bearer {access}",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    r = c.post(
+        "/mcp",
+        headers=bare,
+        json={
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "system_info", "arguments": {}},
+        },
+    )
+    print("stateless tools/call (no session):", r.status_code)
+    assert r.status_code == 200, r.text[:300]
 print("FLOW TEST PASS")
